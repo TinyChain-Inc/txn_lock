@@ -20,6 +20,4 @@ public semaphore instead of the removed `Version` helper.
 | Generic inputs | Both non-Clone input cases; the fix branch additionally checks Send futures |
 
 Run `cargo test --lib semaphore::tests` for focused coverage, and `cargo test`
-and `cargo test --all-features` for native suites and doctests. Collection-level
-Table/Tensor tests remain with `tc-collection`; they verify range mapping and
-retained stream permits rather than reimplementing these overlap cases.
+and `cargo test --all-features` for native suites and doctests.

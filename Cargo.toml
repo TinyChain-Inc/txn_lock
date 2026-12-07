@@ -6,7 +6,7 @@ edition = "2021"
 description = "Utilities to support transactional versioning"
 license = "Apache-2.0"
 readme = "README.md"
-repository = "https://github.com/TinyChain-Inc/tinychain.git"
+repository = "https://github.com/TinyChain-Inc/txn_lock.git"
 
 keywords = ["transaction", "transactional", "lock", "version", "versioning"]
 categories = ["concurrency", "data-structures"]
