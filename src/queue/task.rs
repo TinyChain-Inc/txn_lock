@@ -57,9 +57,14 @@ impl<I: Ord, O> State<I, O> {
         }
     }
 
-    fn check_start(&self, id: &I, capacity: usize) -> Result<(), Error> {
+    fn check_start(
+        &self,
+        id: &I,
+        capacity: usize,
+        accepts: &impl Fn(&[O]) -> bool,
+    ) -> Result<(), Error> {
         self.check(id)?;
-        if let Some(entry) = self.entries.get(id) {
+        let outputs = if let Some(entry) = self.entries.get(id) {
             match entry.status {
                 Status::Active => {}
                 Status::Running => return Err(Error::Busy),
@@ -68,9 +73,17 @@ impl<I: Ord, O> State<I, O> {
                 Status::RolledBack => return Err(Error::RolledBack),
             }
 
-            if entry.outputs.len() == capacity {
-                return Err(Error::Saturated);
-            }
+            entry.outputs.as_slice()
+        } else {
+            &[]
+        };
+
+        if !accepts(outputs) {
+            return Err(Error::Conflict);
+        }
+
+        if outputs.len() == capacity {
+            return Err(Error::Saturated);
         }
 
         Ok(())
@@ -184,12 +197,27 @@ impl<I: Ord, O> TaskQueue<I, O> {
     where
         I: Clone,
     {
-        self.state()?.check_start(&id, self.capacity)?;
+        self.start_if(id, |_| true).await
+    }
+
+    /// Admit a task only if its prior outputs pass a synchronous predicate.
+    /// The predicate is checked before waiting and again under the admission lock.
+    /// It runs under the bookkeeping lock and must not call the queue.
+    /// A rejection leaves prior work eligible for a decision.
+    pub async fn start_if(
+        &self,
+        id: I,
+        accepts: impl Fn(&[O]) -> bool,
+    ) -> Result<Task<'_, I, O>, Error>
+    where
+        I: Clone,
+    {
+        self.state()?.check_start(&id, self.capacity, &accepts)?;
         let preparation = self.operation().await?;
         let (outputs, heap_size) = {
             let mut state = self.state()?;
             // A decision or another task may have completed while admission waited.
-            state.check_start(&id, self.capacity)?;
+            state.check_start(&id, self.capacity, &accepts)?;
             let entry = state.admit(id.clone())?;
             entry.status = Status::Running;
             (std::mem::take(&mut entry.outputs), entry.heap_size.take())
@@ -492,6 +520,11 @@ mod tests {
         }
 
         assert_eq!(queue.start(1).await.err(), Some(Error::Saturated));
+        assert_eq!(
+            queue.start_if(1, <[_]>::is_empty).await.err(),
+            Some(Error::Conflict)
+        );
+
         let mut operation = queue.operation().await.unwrap();
         assert_eq!(operation.commit(&1).unwrap(), Some(vec![10, 20]));
         assert!(operation.pending().is_empty());
@@ -814,6 +847,26 @@ mod tests {
         drop(operation);
         assert_eq!(task.await.err(), Some(Error::Interrupted));
         assert_eq!(decision.await.err(), Some(Error::Interrupted));
+    }
+
+    #[tokio::test]
+    async fn conditional_admission_rechecks_prior_outputs_after_waiting() {
+        let queue = TaskQueue::new(2);
+        let admission = queue.operation().await.unwrap();
+        let mut first = Box::pin(queue.start_if(1, <[_]>::is_empty));
+        let mut second = Box::pin(queue.start_if(1, <[_]>::is_empty));
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut second).is_pending());
+        admission.complete();
+
+        let mut task = first.await.unwrap();
+        task.record(7).unwrap();
+        task.complete().unwrap();
+        assert_eq!(second.await.err(), Some(Error::Conflict));
+
+        let mut operation = queue.operation().await.unwrap();
+        assert_eq!(operation.commit(&1).unwrap(), Some(vec![7]));
+        operation.complete();
     }
 
     #[tokio::test]
