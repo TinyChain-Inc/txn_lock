@@ -114,7 +114,7 @@ use super::semaphore::{PermitRead, PermitWrite, Semaphore};
 use super::{Error, Result};
 
 type Canon<K, V> = HashMap<Key<K>, Arc<V>>;
-type CommitResult<K, V> = Result<(Canon<K, V>, Option<Delta<K, V>>)>;
+type DecisionResult<K, V> = Result<(Canon<K, V>, Option<Delta<K, V>>)>;
 type Delta<K, V> = HashMap<Key<K>, Option<Arc<V>>>;
 type Deltas<I, K, V> = BTreeMap<I, Delta<K, V>>;
 type Pending<K, V> = HashMap<Key<K>, Option<Arc<RwLock<V>>>>;
@@ -291,7 +291,7 @@ where
         Ok(())
     }
 
-    fn read_and_commit(&mut self, txn_id: I) -> CommitResult<K, V> {
+    fn read_and_commit(&mut self, txn_id: I) -> DecisionResult<K, V> {
         if self.check_committed(&txn_id)? {
             return Ok((self.canon(&txn_id), None));
         }
@@ -1326,7 +1326,7 @@ where
     /// Repeated decisions return the historical snapshot without repeating changes.
     ///
     /// Returns an error for an invalid decision or unavailable state.
-    pub async fn read_and_commit(&self, txn_id: I) -> CommitResult<K, V> {
+    pub async fn read_and_commit(&self, txn_id: I) -> DecisionResult<K, V> {
         #[cfg(feature = "logging")]
         log::trace!("read and commit {self:?} at {txn_id:?}");
 
@@ -1348,7 +1348,7 @@ where
     /// Read and commit synchronously, returning [`Error::WouldBlock`] if causal
     /// read admission is unavailable. A rejected call does not commit or release
     /// reservations. Successful and repeated results match [`Self::read_and_commit`].
-    pub fn try_read_and_commit(&self, txn_id: I) -> CommitResult<K, V> {
+    pub fn try_read_and_commit(&self, txn_id: I) -> DecisionResult<K, V> {
         let mut state = self.state_mut();
         if state.check_committed(&txn_id)? {
             return Ok((state.canon(&txn_id), None));
@@ -1388,55 +1388,35 @@ where
 
     /// Read and roll back this [`TxnMapLock`] in a single operation.
     ///
-    /// Returns discarded membership (the version that would have been committed),
-    /// sharing values without cloning payloads. The restored state remains available
-    /// through ordinary transactional reads.
-    /// Returns an error for an invalid decision or unavailable state.
-    pub async fn read_and_rollback(&self, txn_id: I) -> Result<Canon<K, V>> {
+    /// Return the restored membership and this call's discarded changes.
+    /// A removal has no new value. Repeated rollback and rollback at the
+    /// finalized cutoff return the restored membership without changes.
+    /// Values are shared without cloning their payloads.
+    pub async fn read_and_rollback(&self, txn_id: I) -> DecisionResult<K, V> {
         // Reject a known invalid decision before registering a reservation.
         {
             let state = self.state();
             if state.finalized == Some(txn_id) {
-                return Ok(state.canon(&txn_id));
+                return Ok((state.canon(&txn_id), None));
             }
 
-            if state.commits.contains(&txn_id) {
-                return Err(Error::Committed);
-            }
-
-            if state.finalized > Some(txn_id) {
-                return Err(Error::Outdated);
-            }
+            state.check_pending(&txn_id)?;
         }
 
         let _permit = self.semaphore.read(txn_id, Range::All).await?;
-
-        let discarded = {
+        let result = {
             let mut state = self.state_mut();
             if state.finalized == Some(txn_id) {
-                return Ok(state.canon(&txn_id));
+                return Ok((state.canon(&txn_id), None));
             }
 
-            if state.commits.contains(&txn_id) {
-                return Err(Error::Committed);
-            }
-
-            if state.finalized > Some(txn_id) {
-                return Err(Error::Outdated);
-            }
-
-            let deltas = state.commit_version(&txn_id)?;
-            let mut discarded = state.canon(&txn_id);
-            if let Some(deltas) = deltas {
-                merge_owned(&mut discarded, deltas);
-            }
-
-            discarded
+            state.check_pending(&txn_id)?;
+            let discarded = state.commit_version(&txn_id)?;
+            (state.canon(&txn_id), discarded)
         };
 
         self.semaphore.finalize(&txn_id, false)?;
-
-        Ok(discarded)
+        Ok(result)
     }
 
     /// Finalize the state of this [`TxnMapLock`] at `txn_id`.
@@ -1488,7 +1468,8 @@ where
         Ok(inspect(baseline, latest, state.finalized))
     }
 
-    /// Inspect retained canonical, committed, and pending entries synchronously.
+    /// Inspect the baseline first, then committed changes in transaction order,
+    /// then pending changes in transaction order. The two groups are not interleaved.
     ///
     /// `None` identifies the finalized baseline; other IDs identify retained
     /// versions, including removals. Pending values in use return `WouldBlock`.

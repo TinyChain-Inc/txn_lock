@@ -27,8 +27,8 @@ use std::fmt;
 use std::hash::Hash;
 use std::sync::{Arc, Mutex};
 
-use crate::Error;
 use super::{Entry, State};
+use crate::Error;
 
 /// A transactional message queue
 pub struct MessageQueue<I, M> {

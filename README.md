@@ -1,8 +1,8 @@
 # txn_lock
 A futures-aware read-write lock for Rust which supports transaction-specific versioning
 
-`TxnMapLock::inspect_versions` synchronously inspects retained baseline,
-committed, and pending entries, including removals. Its callback cannot retain
+`TxnMapLock::inspect_versions` visits the baseline, then committed changes in
+transaction order, then pending changes in transaction order, including removals. Its callback cannot retain
 borrowed values or reenter the lock; a busy pending value returns `WouldBlock`,
 possibly after earlier callbacks. It grants no transactional read capability.
 Storage owners must coordinate native publication separately when using this
@@ -90,10 +90,9 @@ borrows before deciding. Rejected synchronous set mutations register no reservat
 Plain scalar, map, and set commits also succeed idempotently at the exact
 finalized cutoff. Strictly older decisions remain outdated.
 
-Map `read_and_rollback` returns discarded membership: the version that would
-have been committed. Values remain shared without payload cloning. Restored state
-is available through ordinary transactional reads; no second snapshot is returned.
-Repeated rollback and exact-cutoff calls return the current baseline membership.
+Map `read_and_rollback` returns the restored membership and discarded changes
+together, sharing values without cloning payloads. Removed keys have no new
+value. Repeated rollback and exact-cutoff calls return no changes.
 Vacant entries can inspect the committed value hidden by a removal, so resource
 owners can preserve identity when recreating a name within the same transaction.
 `EntryVacant::get_committed` rejects newer committed changes to that exact key,
