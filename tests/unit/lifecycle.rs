@@ -142,7 +142,7 @@ async fn retained_map_inspection_covers_versions_and_busy_values() {
 }
 
 #[tokio::test]
-async fn rollback_returns_discarded_membership_and_restores_state() {
+async fn rollback_returns_restored_membership_and_discarded_changes() {
     #[derive(Debug)]
     struct Value(u64);
 
@@ -161,14 +161,7 @@ async fn rollback_returns_discarded_membership_and_restores_state() {
     assert_eq!(guard.0, 200);
     drop(guard);
 
-    let discarded = map.read_and_rollback(2).await.unwrap();
-    let restored = map
-        .iter(2)
-        .await
-        .unwrap()
-        .map(|(key, value)| (*key, value.0))
-        .collect::<BTreeMap<_, _>>();
-
+    let (restored, changes) = map.read_and_rollback(2).await.unwrap();
     let values =
         |snapshot: &std::collections::HashMap<crate::map::Key<i32>, std::sync::Arc<Value>>| {
             snapshot
@@ -177,22 +170,31 @@ async fn rollback_returns_discarded_membership_and_restores_state() {
                 .collect::<BTreeMap<_, _>>()
         };
 
-    assert_eq!(restored, BTreeMap::from([(1, 10), (2, 20), (3, 30)]));
+    let expected = BTreeMap::from([(1, 10), (2, 20), (3, 30)]);
+    assert_eq!(values(&restored), expected);
+    let changes = changes
+        .unwrap()
+        .into_iter()
+        .map(|(key, value)| (*key, value.map(|value| value.0)))
+        .collect::<BTreeMap<_, _>>();
+
     assert_eq!(
-        values(&discarded),
-        BTreeMap::from([(2, 200), (3, 30), (4, 40)])
+        changes,
+        BTreeMap::from([(1, None), (2, Some(200)), (4, Some(40))])
     );
 
     let unchanged = map.get(2, &3).await.unwrap().unwrap();
-    assert!(std::ptr::eq(&*unchanged, &**discarded.get(&3).unwrap()));
+    assert!(std::ptr::eq(&*unchanged, &**restored.get(&3).unwrap()));
     drop(unchanged);
     map.insert(3, 1, Value(11)).await.unwrap();
-    let again = map.read_and_rollback(2).await.unwrap();
-    assert_eq!(values(&again), restored);
+    let (again, changes) = map.read_and_rollback(2).await.unwrap();
+    assert_eq!(values(&again), expected);
+    assert!(changes.is_none());
     assert_eq!(map.get(3, &1).await.unwrap().unwrap().0, 11);
     map.finalize(2).unwrap();
-    let at_cutoff = map.read_and_rollback(2).await.unwrap();
-    assert_eq!(values(&at_cutoff), restored);
+    let (at_cutoff, changes) = map.read_and_rollback(2).await.unwrap();
+    assert_eq!(values(&at_cutoff), expected);
+    assert!(changes.is_none());
     assert_eq!(map.read_and_rollback(1).await.unwrap_err(), Error::Outdated);
 }
 
@@ -459,9 +461,9 @@ async fn entries_return_their_keys_and_set_decisions_are_fallible() {
 
     assert_eq!(**entry.get_committed().unwrap().as_ref().unwrap(), 91);
     drop(entry.insert(92).unwrap());
-    let discarded = map.read_and_rollback(2).await.unwrap();
-    assert_eq!(*map.get(2, &9).await.unwrap().unwrap(), 91);
-    assert_eq!(**discarded.get(&9).unwrap(), 92);
+    let (restored, discarded) = map.read_and_rollback(2).await.unwrap();
+    assert_eq!(*restored[&9], 91);
+    assert_eq!(**discarded.unwrap()[&9].as_ref().unwrap(), 92);
 
     let set = TxnSetLock::with_contents(1, [1, 2]);
     set.commit(1).unwrap();
