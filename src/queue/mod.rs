@@ -6,6 +6,7 @@ use std::hash::Hash;
 
 use super::Error;
 
+pub mod event;
 pub mod message;
 pub mod task;
 

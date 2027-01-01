@@ -20,6 +20,23 @@ Inspection requires a cutoff ID and rejects outdated cutoffs. `TxnLock::ptr_eq`
 compares shared-owner identity without reading values, allowing lifecycle callers
 to avoid processing clones of the same owner repeatedly.
 
+`queue::event::EventQueue<I, E>` holds a FIFO of unread events for each
+transaction. Give `new` a positive capacity. `push(id, event)` is synchronous
+and returns `Saturated` at the limit. Call `subscribe(id)` to receive existing
+and future events with `recv().await` or `try_recv()`.
+
+All waiters for that ID are notified. They compete for the events, so exactly
+one subscriber takes each delivered event and there is a single unread
+remainder. Cancelling a pending receive leaves that remainder unchanged.
+Callers bound the number of live transactions and subscriptions.
+
+`commit(id)` and `rollback(&id)` close the transaction and return its unread
+events once, in order. As with task queues, the decision is retained until
+finalization. Repeating it returns an empty vector. A conflicting decision,
+push or receive reports `Committed` or `RolledBack`. Finalizing a cutoff
+discards covered events and decisions. Affected waiters receive `Outdated`,
+as do all remaining waiters when the last queue handle is dropped.
+
 `queue::task::TaskQueue<I, Out>` holds ordered outputs from caller-driven work.
 Construct it with a positive per-transaction capacity, await a task with `start`,
 record its output before executing the corresponding operation, and call
